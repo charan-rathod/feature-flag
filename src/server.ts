@@ -4,6 +4,13 @@ import { Pool } from 'pg';
 import Redis from 'ioredis';
 import { PgFlagStore } from './repositories/pgFlagStore';
 import { CachedFlagStore, FLAG_CHANGE_CHANNEL } from './repositories/cachedFlagStore';
+import { FlagStore } from './repositories/store';
+import {
+  MemoryAuditStore,
+  MemoryExperimentStore,
+  MemorySegmentStore,
+  seedMemoryDemoData,
+} from './repositories/memoryStores';
 import {
   CreateFlagInput,
   UserContext,
@@ -12,6 +19,7 @@ import {
   Flag,
   CreateSegmentInput,
   SegmentCondition,
+  FlagRepository,
 } from './types';
 import { evaluateFlag } from './services/evaluation';
 import { SegmentStore } from './repositories/segmentStore';
@@ -30,47 +38,96 @@ export function buildServer(pool?: Pool, redisClient?: Redis) {
   });
 
   app.addHook('preHandler', async (request, reply) => {
-    // Skip auth for health check and CORS preflight
-    if (request.url === '/health' || request.method === 'OPTIONS') return;
+    // Skip auth for root info, health check, and CORS preflight
+    if (request.url === '/' || request.url === '/health' || request.method === 'OPTIONS') return;
     const providedKey = request.headers['x-api-key'];
     if (providedKey !== config.apiKey) {
       reply.code(401).send({ error: 'Unauthorized: missing or invalid API key' });
     }
   });
 
-  const dbPool =
-    pool ??
-    new Pool({
-      connectionString: config.databaseUrl,
+  const useMemory = !pool && config.useMemoryStore;
+  let dbPool: Pool | null = null;
+  let redis: Redis | null = null;
+  let store: FlagRepository;
+  let segmentStore: SegmentStore | MemorySegmentStore;
+  let experimentStore: ExperimentStore | MemoryExperimentStore;
+  let auditStore: AuditStore | MemoryAuditStore;
+
+  if (useMemory) {
+    const memoryFlags = new FlagStore();
+    const memorySegments = new MemorySegmentStore();
+    const memoryExperiments = new MemoryExperimentStore();
+    const memoryAudit = new MemoryAuditStore();
+    const seedPromise = seedMemoryDemoData(memoryFlags, memorySegments, memoryAudit);
+
+    app.addHook('onRequest', async () => {
+      await seedPromise;
     });
 
-  const redis = redisClient ?? new Redis(config.redisUrl);
+    store = memoryFlags;
+    segmentStore = memorySegments;
+    experimentStore = memoryExperiments;
+    auditStore = memoryAudit;
+  } else {
+    const isLocalDb =
+      config.databaseUrl.includes('localhost') ||
+      config.databaseUrl.includes('127.0.0.1') ||
+      config.databaseUrl.includes('sslmode=disable');
 
-  const store = new CachedFlagStore(new PgFlagStore(dbPool), redis);
-  const segmentStore = new SegmentStore(dbPool);
-  const experimentStore = new ExperimentStore(dbPool);
-  const auditStore = new AuditStore(dbPool);
+    dbPool =
+      pool ??
+      new Pool({
+        connectionString: config.databaseUrl,
+        ...(config.nodeEnv === 'production' && !isLocalDb
+          ? { ssl: { rejectUnauthorized: false } }
+          : {}),
+      });
 
-  if (!redisClient) {
-    app.addHook('onClose', async () => {
-      await redis.quit();
-    });
+    redis = redisClient ?? new Redis(config.redisUrl);
+
+    store = new CachedFlagStore(new PgFlagStore(dbPool), redis);
+    segmentStore = new SegmentStore(dbPool);
+    experimentStore = new ExperimentStore(dbPool);
+    auditStore = new AuditStore(dbPool);
+
+    if (!redisClient) {
+      app.addHook('onClose', async () => {
+        await redis?.quit();
+      });
+    }
   }
 
-  // --- Health Check ---
+  // --- Root & Health Check ---
+
+  app.get('/', async () => {
+    return {
+      status: 'ok',
+      service: 'feature-flag-api',
+      mode: useMemory ? 'in-memory' : 'postgres-redis',
+    };
+  });
 
   app.get('/health', async () => {
+    if (useMemory) {
+      return {
+        status: 'healthy',
+        mode: 'in-memory',
+        checks: { postgres: 'in-memory', redis: 'in-memory' },
+      };
+    }
+
     const checks: Record<string, string> = {};
 
     try {
-      await dbPool.query('SELECT 1');
+      await dbPool!.query('SELECT 1');
       checks.postgres = 'ok';
     } catch {
       checks.postgres = 'error';
     }
 
     try {
-      await redis.ping();
+      await redis!.ping();
       checks.redis = 'ok';
     } catch {
       checks.redis = 'error';
@@ -310,8 +367,6 @@ export function buildServer(pool?: Pool, redisClient?: Redis) {
   app.get('/stream', async (request, reply) => {
     reply.hijack();
 
-    const subscriber = redis.duplicate();
-
     reply.raw.writeHead(200, {
       'Content-Type': 'text/event-stream',
       'Cache-Control': 'no-cache',
@@ -319,6 +374,11 @@ export function buildServer(pool?: Pool, redisClient?: Redis) {
     });
     reply.raw.write(': connected\n\n');
 
+    if (!redis) {
+      return;
+    }
+
+    const subscriber = redis.duplicate();
     await subscriber.subscribe(FLAG_CHANGE_CHANNEL);
 
     subscriber.on('message', (_channel, message) => {

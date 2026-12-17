@@ -1,4 +1,27 @@
+databases:
+  - name: feature-flag-db
+    plan: free
+
 services:
+  - type: web
+    runtime: node
+    name: feature-flag-api
+    plan: free
+    buildCommand: npm ci && npm run build
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DATABASE_URL
+        fromDatabase:
+          name: feature-flag-db
+          property: connectionString
+      - key: REDIS_URL
+        sync: false
+      - key: API_KEY
+        generateValue: true
+
   # Dashboard SPA (React + Vite + react-router BrowserRouter).
   # Every route below "/" is client-side only, so Render must serve index.html
   # for unmatched paths instead of looking for a real file and 404-ing.
@@ -8,6 +31,11 @@ services:
     rootDir: dashboard
     buildCommand: npm install && npm run build
     staticPublishPath: ./dist
+    envVars:
+      - key: VITE_API_BASE
+        sync: false
+      - key: VITE_API_KEY
+        sync: false
     routes:
       # Real build assets are untouched: Render skips rewrite rules for paths
       # that exist on disk (/assets/*, /favicon.svg, ...). Keep this rule last.
